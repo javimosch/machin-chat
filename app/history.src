@@ -14,6 +14,7 @@ func hist_len() { return state_int("hist:len", 0) }
 func hist_clear() {
     set_int("hist:len", 0)
     set_int("hist:next", 0)
+    set_int("hist:seq", 0)
 }
 
 func hist_add(kind, name, body) {
@@ -28,6 +29,7 @@ func hist_add(kind, name, body) {
     set_int("hist:next", (slot + 1) % HIST_CAP)
     n := hist_len()
     if n < HIST_CAP { set_int("hist:len", n + 1) }
+    set_int("hist:seq", state_int("hist:seq", 0) + 1)
 }
 
 // i = 0 is the oldest message kept
@@ -35,4 +37,50 @@ func hist_get(i) {
     slot := (state_int("hist:next", 0) - hist_len() + i + HIST_CAP) % HIST_CAP
     k := "hist:" + str(slot)
     return ChatMsg{kind: state_str(k + ":kind", ""), name: state_str(k + ":name", ""), text: state_str(k + ":text", "")}
+}
+
+// ---- stick-to-bottom for scroll_view("msgs") ----
+// scroll_view owns "msgs:scroll" and only moves it on wheel input, so without
+// help the list sits at the oldest message while new ones pile up below the
+// fold. While pinned, the offset is forced to the same max scroll_view clamps
+// to (last frame's content minus its height). A wheel-up over the list unpins
+// and scrolling back to the bottom repins — the usual chat behaviour.
+// hist:seq bumps on every hist_add/hist_clear; when it changes while pinned
+// we animate() one extra frame, because the max scroll computed from last
+// frame's layout doesn't include this frame's new messages yet — the extra
+// frame makes them the pin target instead of leaving the newest message(s)
+// below the fold until the next unrelated repaint.
+func msgs_pin(sv) {
+    if sv < 0 || sv >= g_prevn { return }
+    prev_el := state_int("msgs:elem", -1)
+    set_int("msgs:elem", sv)
+    // the element stream shifted (e.g. a text field took focus and emitted
+    // its caret): last frame's rects no longer line up, so skip a frame
+    if prev_el >= 0 && prev_el != sv { return }
+    mx := prev_content(sv) - prev_h(sv)
+    if mx < 0.0 { mx = 0.0 }
+    sc := state_f("msgs:scroll", 0.0)
+    pinned := state_int("msgs:pinned", 1)
+    if hovered(sv) && mdk_wheel() > 0.0 {
+        pinned = 0
+    } else if sc >= mx {
+        pinned = 1
+    }
+    set_int("msgs:pinned", pinned)
+    if pinned == 0 { return }
+    set_f("msgs:scroll", mx)
+    sf(sv, E_SCROLL, mx)
+    seq := state_int("hist:seq", 0)
+    if seq != state_int("msgs:seq", -1) {
+        set_int("msgs:seq", seq)
+        animate()
+    }
+    // a resize moves the same max scroll; same corrective frame
+    ww := int(mdk_win_w())
+    wh := int(mdk_win_h())
+    if ww != state_int("msgs:ww", -1) || wh != state_int("msgs:wh", -1) {
+        set_int("msgs:ww", ww)
+        set_int("msgs:wh", wh)
+        animate()
+    }
 }

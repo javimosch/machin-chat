@@ -119,6 +119,7 @@ func chat_connect() {
     }
     g_gen = g_gen + 1
     hist_clear()
+    set_int("msgs:pinned", 1)   // a fresh room opens pinned to the newest message
     g_status = ST_CONNECTING
     host, port, path := chat_ws_endpoint()
     go net_dial(g_gen, host, port, path)
