@@ -54,6 +54,7 @@ func view() {
         end()
 
         sv := scroll_view("msgs")
+        msgs_pin(sv)
         fill()
         gap(4.0)
             n := hist_len()
