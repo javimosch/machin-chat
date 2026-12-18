@@ -15,5 +15,13 @@ for image in ubuntu:22.04 ubuntu:24.04; do
         cat /tmp/out
         # "ready" is printed after the first frame; 124 = still running when stopped
         grep -qx ready /tmp/out && [ "$code" -eq 124 ] || { echo "exit $code"; exit 1; }
+        # the CLI surface must answer with no display at all — it is the
+        # agent-first half of the binary and needs no windowing at all
+        vout=$(HOME=/tmp/home /app version) || { echo "cli version exit $?"; exit 1; }
+        echo "$vout" | grep -q '"ok":true' || { echo "cli version bad: $vout"; exit 1; }
+        HOME=/tmp/home MDK_CHAT_SERVER=ws://127.0.0.1:1 /app send x 2>/dev/null
+        rc=$?
+        [ "$rc" -eq 100 ] || { echo "cli dead-port exit $rc, want 100"; exit 1; }
+        echo "cli smoke ok"
     ' || { echo "::error::the app did not start on $image (90: the check could not be set up)"; exit 1; }
 done
