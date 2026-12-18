@@ -1,0 +1,295 @@
+// cli.src — the agent-first command surface of machin-chat.
+//
+// Same binary, two faces: bare invocation falls through to the SDL desktop
+// app; any verb runs here before SDL initializes, so bots, bridges and
+// digests can drive rooms headless. The transport is the app's own net layer
+// (net.src/wsclient.src) used synchronously — a CLI may block where the UI
+// may not, so the goroutine readers simply report on the same g_ch channel
+// and the verbs collect events with deadlines instead of per-frame drains.
+// Output contract: JSON on stdout, typed errors, semantic exit codes.
+
+var VERSION = "0.3.0"
+
+// --- output helpers ------------------------------------------------------
+
+func emit_error(code, etype, message, recoverable, suggestions) {
+    println("{\"ok\":false,\"error\":{\"code\":" + str(code) +
+        ",\"type\":" + json(etype) + ",\"message\":" + json(message) +
+        ",\"recoverable\":" + json(recoverable) + ",\"suggestions\":" + suggestions + "}}")
+    exit(code)
+}
+
+// --- small cli utilities ---------------------------------------------------
+
+// value of --flag, "" when absent
+func cli_flagval(a, x) {
+    i := 2
+    while i < len(a) {
+        if a[i] == x && i + 1 < len(a) { return a[i + 1] }
+        i = i + 1
+    }
+    return ""
+}
+
+func cli_room(a) {
+    r := clip_utf8(trim(cli_flagval(a, "--room")), MAX_ROOM)
+    if r == "" { return "general" }
+    return r
+}
+
+func cli_name(a) {
+    n := clip_utf8(trim(cli_flagval(a, "--name")), MAX_NAME)
+    if n == "" { return "you" }
+    return n
+}
+
+// chat_server() + room/name -> the parts wsc_open wants. Mirrors
+// chat_ws_endpoint, but parameterized: the CLI takes room/name from flags,
+// not from UI state fields.
+func cli_ws_endpoint(room, name) (host, port, path) {
+    rest := chat_server() + "/ws?room=" + url_encode(room) + "&name=" + url_encode(name)
+    if has_prefix(rest, "ws://") { rest = substr(rest, 5, len(rest)) }
+    slash := index(rest, "/")
+    hostport := rest
+    path = "/"
+    if slash >= 0 { hostport = substr(rest, 0, slash)  path = substr(rest, slash, len(rest)) }
+    host = hostport
+    port = 80
+    colon := index(hostport, ":")
+    if colon >= 0 {
+        host = substr(hostport, 0, colon)
+        port = parse_int(substr(hostport, colon+1, len(hostport)))
+    }
+}
+
+// connect and wait for NET_OPEN; -1 when the server does not answer in time
+// or refuses. chat_wake() is a no-op here (g_wake_ty stays 0 — nothing ever
+// registered the SDL event), so the readers' emits are inert pre-SDL.
+func cli_dial(room, name) (fd) {
+    fd = -1
+    net_init()
+    g_gen = g_gen + 1
+    gen := g_gen
+    host, port, path := cli_ws_endpoint(room, name)
+    go net_dial(gen, host, port, path)
+    deadline := now_ms() + 8000
+    done := false
+    while now_ms() < deadline && done == false {
+        select {
+        case ev := <-g_ch:
+            if ev.gen == gen {
+                if ev.kind == NET_OPEN { fd = ev.fd  done = true }
+                if ev.kind == NET_CLOSED { done = true }
+            }
+        default:
+        }
+        if done == false { sleep(20) }
+    }
+    return fd
+}
+
+// --- verbs -----------------------------------------------------------------
+
+func cmd_send(a) {
+    text := ""
+    i := 2
+    while i < len(a) {
+        if has_prefix(a[i], "-") == false && text == "" { text = a[i] }
+        i = i + 1
+    }
+    if text == "" {
+        emit_error(82, "validation_error", "send needs a message text", false, "[\"machin-chat send \\\"<text>\\\" --room ops\"]")
+    }
+    if len(text) > MAX_MESSAGE {
+        emit_error(82, "validation_error", "message is " + str(len(text)) + " bytes, the server limit is " + str(MAX_MESSAGE), false, "[]")
+    }
+    room := cli_room(a)
+    fd := cli_dial(room, cli_name(a))
+    if fd < 0 {
+        emit_error(100, "connection_error", "cannot reach " + chat_server() + " — is machin-rooms running?", true, "[\"machin-rooms &\",\"MDK_CHAT_SERVER=ws://host:48500 machin-chat send ...\"]")
+    }
+    ok := net_write(fd, 1, bytes(text))
+    close(fd)
+    if ok == 0 {
+        emit_error(100, "connection_error", "write failed — connection dropped mid-send", true, "[]")
+    }
+    println("{\"ok\":true,\"version\":" + json(VERSION) + ",\"command\":\"send\",\"server\":" + json(chat_server()) +
+        ",\"room\":" + json(room) + ",\"bytes\":" + str(len(text)) + "}")
+    exit(0)
+}
+
+func cmd_listen(a) {
+    room := cli_room(a)
+    name := cli_name(a)
+    timeout := parse_int(cli_flagval(a, "--timeout"))
+    if timeout <= 0 { timeout = 10 }
+    count := parse_int(cli_flagval(a, "--count"))
+    if count <= 0 { count = 50 }
+    fd := cli_dial(room, name)
+    if fd < 0 {
+        emit_error(100, "connection_error", "cannot reach " + chat_server() + " — is machin-rooms running?", true, "[\"machin-rooms &\"]")
+    }
+    raws := []string{}
+    deadline := now_ms() + timeout * 1000
+    open := true
+    for now_ms() < deadline && len(raws) < count && open {
+        select {
+        case ev := <-g_ch:
+            if ev.kind == NET_MSG { raws = append(raws, ev.data) }
+            if ev.kind == NET_CLOSED { open = false }
+        default:
+        }
+        sleep(20)
+    }
+    close(fd)
+    out := "{\"ok\":true,\"version\":" + json(VERSION) + ",\"command\":\"listen\",\"server\":" + json(chat_server()) +
+        ",\"room\":" + json(room) + ",\"count\":" + str(len(raws)) + ",\"messages\":["
+    i := 0
+    while i < len(raws) {
+        if i > 0 { out = out + "," }
+        ty := jstr(raws[i], ".type")
+        out = out + "{\"type\":" + json(ty) + ",\"name\":" + json(jstr(raws[i], ".name")) +
+            ",\"text\":" + json(jstr(raws[i], ".text")) + "}"
+        i = i + 1
+    }
+    println(out + "]}")
+    exit(0)
+}
+
+// --- meta surface ------------------------------------------------------------
+
+func print_help() {
+    println("machin-chat — agent-first live room chat (machin-365)")
+    println("")
+    println("usage:")
+    println("  machin-chat            — the desktop app (needs a display)")
+    println("  machin-chat send \"<text>\" [--room r] [--name n]")
+    println("  machin-chat listen [--room r] [--name n] [--timeout secs] [--count n]")
+    println("  machin-chat guide [--human]   — the full mental model, embedded")
+    println("  machin-chat help-json         — machine-readable catalog")
+    println("  machin-chat feedback \"<msg>\" [--kind bug|idea|praise|note]")
+    println("  machin-chat version")
+    println("")
+    println("JSON on stdout by default. Server: MDK_CHAT_SERVER (default")
+    println("ws://127.0.0.1:48500). Chat is live-only: no history, no persistence —")
+    println("listen collects what happens while it runs. See guide.")
+    exit(0)
+}
+
+func guide_json() {
+    g := "{"
+    g = g + "\"machin-chat\":\"agent-first live room chat — post and read room messages programmatically, same binary as the desktop app\","
+    g = g + "\"one_liner\":\"A WebSocket chat client for machin-rooms. Bare launch is the desktop app; verbs are the CLI — send posts, listen collects what happens while it runs. JSON on stdout, typed errors, spec exit codes.\","
+    g = g + "\"version\":" + json(VERSION) + ","
+    g = g + "\"model\":{"
+    g = g + "\"transport\":\"plain ws:// to a machin-rooms server (MDK_CHAT_SERVER, default ws://127.0.0.1:48500). No TLS — the wss builtins are TLS-only and rooms is a loopback/LAN server.\","
+    g = g + "\"protocol\":\"GET /ws?room=<r>&name=<n> upgraded to WebSocket; client sends plain text frames, server broadcasts {type:msg,name,text} and {type:sys,text,count} JSON frames.\","
+    g = g + "\"persistence\":\"NONE — chat is live-only. listen is a window, not a log: it collects what is broadcast while it is connected. If nothing happens during the window, count is 0 and that is a correct answer, not an error.\","
+    g = g + "\"output\":\"JSON on stdout — stdout is the API. Errors are typed JSON with semantic exit codes.\""
+    g = g + "},"
+    g = g + "\"loop\":[\"machin-chat send \\\"hello\\\" --room ops --name bot\",\"machin-chat listen --room ops --timeout 30\"],"
+    g = g + "\"concepts\":{"
+    g = g + "\"two faces\":\"the same binary is the desktop app (no args) and the CLI (any verb). Verbs never touch SDL, so they work headless\","
+    g = g + "\"live-only\":\"there is no history to query — messages exist only while broadcast. For a digest or bridge, run listen long or often; bkn events is the noted future fit for persistence\","
+    g = g + "\"echo\":\"the server broadcasts to every member of the room including the sender — a listener sees its own sends too\","
+    g = g + "\"limits\":\"room names cut at 64 bytes, user names at 32, messages over 128 KiB refused — the server's own rules, kept client-side\""
+    g = g + "},"
+    g = g + "\"commands\":{\"local\":["
+    g = g + "\"machin-chat send \\\"<text>\\\" [--room r] [--name n]\",\"machin-chat listen [--room r] [--name n] [--timeout secs] [--count n]\"],"
+    g = g + "\"meta\":[\"machin-chat guide [--human]\",\"machin-chat help-json\",\"machin-chat feedback \\\"<msg>\\\"\",\"machin-chat version\"]},"
+    g = g + "\"examples\":["
+    g = g + "{\"goal\":\"CI posts a deploy notice to the ops room\",\"do\":[\"machin-chat send \\\"deploy finished: v1.2.3\\\" --room ops --name ci-bot\"]},"
+    g = g + "{\"goal\":\"agent watches a room while a task runs\",\"do\":[\"machin-chat listen --room ops --timeout 120 | jq -r '.messages[] | select(.type==\\\"msg\\\") | .text'\"]},"
+    g = g + "{\"goal\":\"smoke-test a rooms server\",\"do\":[\"machin-rooms &\",\"machin-chat send ping --name probe\",\"machin-chat listen --timeout 5\"]}"
+    g = g + "],"
+    g = g + "\"gotchas\":["
+    g = g + "\"listen count 0 is a correct answer — it means the room was quiet during the window, not that reading failed. Connection failures are exit 100, silence is exit 0\","
+    g = g + "\"there is no room listing: rooms exist only as connections — the server has no directory endpoint\","
+    g = g + "\"send returns after the frame is written, not after anyone read it — delivery is the broadcast itself, there are no acks\","
+    g = g + "\"plain ws:// — do not put a rooms server on the open internet; it is a loopback/LAN tool\""
+    g = g + "],"
+    g = g + "\"see_also\":[\"machin-chat help-json\",\"https://github.com/javimosch/machin-rooms\",\"machin-tasks guide\"]"
+    g = g + "}"
+    return g
+}
+
+func cmd_guide(a) {
+    human := false
+    i := 2
+    while i < len(a) {
+        if a[i] == "--human" || a[i] == "--text" { human = true }
+        i = i + 1
+    }
+    if human {
+        println("# machin-chat guide")
+        println("")
+        println("Agent-first live room chat — same binary as the desktop app.")
+        println("send posts, listen collects what happens while it runs (chat is")
+        println("live-only: no history). Quick loop:")
+        println("")
+        println("  machin-chat send \"hello\" --room ops --name bot")
+        println("  machin-chat listen --room ops --timeout 30")
+        println("")
+        println("Server: MDK_CHAT_SERVER (default ws://127.0.0.1:48500, plain ws).")
+        println("Run `machin-chat guide` without --human for the full structured guide.")
+    } else {
+        println("{\"ok\":true,\"version\":" + json(VERSION) + ",\"guide\":" + guide_json() + "}")
+    }
+    exit(0)
+}
+
+func cmd_help_json() {
+    println("{\"version\":" + json(VERSION) + ",\"output\":\"json\",\"commands\":{" +
+        "\"send\":{\"args\":[\"text\"],\"flags\":[\"--room <r>\",\"--name <n>\"],\"auth\":false}," +
+        "\"listen\":{\"args\":[],\"flags\":[\"--room <r>\",\"--name <n>\",\"--timeout <secs>\",\"--count <n>\"],\"auth\":false}," +
+        "\"guide\":{\"args\":[],\"flags\":[\"--human\"],\"auth\":false}," +
+        "\"help-json\":{\"args\":[],\"auth\":false}," +
+        "\"feedback\":{\"args\":[\"message\"],\"flags\":[\"--kind <k>\"],\"auth\":false}," +
+        "\"version\":{\"args\":[],\"auth\":false}" +
+        "},\"exit_codes\":{\"0\":\"success (listen count 0 is success — quiet room)\",\"80\":\"invalid arguments\",\"82\":\"validation error\",\"100\":\"server connection error\",\"110\":\"internal error\"}," +
+        "\"env\":[\"MDK_CHAT_SERVER\",\"FEEDBACK_RELAY\"]}")
+    exit(0)
+}
+
+func cmd_feedback(a) {
+    msg := ""
+    kind := "note"
+    i := 2
+    while i < len(a) {
+        if a[i] == "--kind" && i + 1 < len(a) { i = i + 1  kind = a[i] } else {
+        if has_prefix(a[i], "-") == false && msg == "" { msg = a[i] } }
+        i = i + 1
+    }
+    if msg == "" {
+        emit_error(82, "validation_error", "feedback needs a message", false, "[\"machin-chat feedback \\\"<message>\\\"\"]")
+    }
+    relay := env("FEEDBACK_RELAY")
+    if relay == "" { relay = "https://feedback.intrane.fr/v1/feedback" }
+    if relay != "off" {
+        payload := "{\"app\":\"machin-chat\",\"version\":" + json(VERSION) +
+            ",\"kind\":" + json(kind) + ",\"message\":" + json(msg) + ",\"ts\":" + str(now_ms()) + "}"
+        _, _, _ := http_request("POST", relay, []string{"Content-Type: application/json"}, payload)
+    }
+    println("{\"ok\":true,\"version\":" + json(VERSION) + ",\"command\":\"feedback\",\"recorded\":true}")
+    exit(0)
+}
+
+// --- the pre-SDL entry point --------------------------------------------------
+export func mdk_cli() (rc) {
+    rc = -1
+    a := cli_args()
+    if len(a) < 2 { return rc }   // bare invocation → the desktop app
+    cmd := a[1]
+    if cmd == "help" || cmd == "--help" || cmd == "-h" { print_help() }
+    if cmd == "guide" { cmd_guide(a) }
+    if cmd == "help-json" || cmd == "--help-json" { cmd_help_json() }
+    if cmd == "feedback" { cmd_feedback(a) }
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        println("{\"ok\":true,\"version\":" + json(VERSION) + "}")
+        exit(0)
+    }
+    if cmd == "send" { cmd_send(a) }
+    if cmd == "listen" { cmd_listen(a) }
+    emit_error(80, "invalid_arguments", "unknown command: " + cmd, false, "[\"machin-chat help\",\"machin-chat guide\"]")
+    return rc
+}
