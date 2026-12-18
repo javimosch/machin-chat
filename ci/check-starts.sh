@@ -18,7 +18,7 @@ for image in ubuntu:22.04 ubuntu:24.04; do
         # the CLI surface must answer with no display at all — it is the
         # agent-first half of the binary and needs no windowing at all
         vout=$(HOME=/tmp/home /app version) || { echo "cli version exit $?"; exit 1; }
-        echo "$vout" | grep -q '"ok":true' || { echo "cli version bad: $vout"; exit 1; }
+        echo "$vout" | grep -q "\"ok\":true" || { echo "cli version bad: $vout"; exit 1; }
         HOME=/tmp/home MDK_CHAT_SERVER=ws://127.0.0.1:1 /app send x 2>/dev/null
         rc=$?
         [ "$rc" -eq 100 ] || { echo "cli dead-port exit $rc, want 100"; exit 1; }
