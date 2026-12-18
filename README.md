@@ -15,6 +15,24 @@ are TLS-only; see javimosch/machin#694).
   line on screen). Messages are live-only for now; bkn `events` is the natural
   persistence/sync fit later
 
+## CLI (agent-first)
+
+The same binary is the desktop app (no args) and a spec-conformant CLI
+(any verb) — verbs run before SDL initializes, so they work headless:
+
+```sh
+machin-chat send "<text>" [--room r] [--name n]
+machin-chat listen [--room r] [--name n] [--timeout secs] [--count n]
+machin-chat guide          # the embedded mental model (JSON or --human)
+machin-chat help-json      # machine-readable command catalog
+```
+
+JSON on stdout, typed errors, semantic exit codes
+([cli-specs](https://cli-specs.intrane.fr/), conformance 19/19). Chat is
+live-only: `listen` collects what is broadcast while it runs — a quiet
+room is `count: 0`, exit 0, not an error. Bots, bridges and digests can
+drive rooms without a display.
+
 ## Run
 
 ```sh
