@@ -8,7 +8,7 @@
 // and the verbs collect events with deadlines instead of per-frame drains.
 // Output contract: JSON on stdout, typed errors, semantic exit codes.
 
-var VERSION = "0.3.0"
+var VERSION = "0.3.1"
 
 // --- output helpers ------------------------------------------------------
 
